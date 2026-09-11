@@ -2,6 +2,7 @@
 #include <iostream>
 #include <stdio.h>
 #include <cstdlib>
+#include <array>
 #include <vector>
 #include <string>
 
@@ -29,6 +30,9 @@ namespace py = pybind11;
 #endif
 
 typedef std::vector<double> state_type;
+typedef std::array<double, 3> vector3_type;
+typedef std::array<double, 6> vector6_type;
+typedef std::array<double, 9> matrix3_type;
 
 class PropObserver{
 	public:
@@ -67,19 +71,20 @@ class NBODY{
 		void EOM_STM(state_type &x, state_type &dx, const double t);
 
 		// Primary acceleration computation function declaration
-		void get_primary_acceleration(const state_type &x, state_type &acc, state_type &A_subset);
+		void get_primary_acceleration(const state_type &x, vector3_type &acc,
+				matrix3_type &A_subset);
 
 		// Perturbing acceleration computation function declaration
-		void get_perturbing_acceleration(const double t, SpiceBody pert_body,
-				int central_body_ID, cr3bp_system sys, const state_type &state,
-				state_type &acc, state_type &A_subset, state_type &sum_term);
+		void get_perturbing_acceleration(const double t,
+				const SpiceBody &pert_body, int central_body_ID,
+				const cr3bp_system &sys, const state_type &state,
+				vector3_type &acc, matrix3_type &A_subset,
+				vector6_type &sum_term);
 
         // partial of states wrt epoch summation term computation (eq 4.11 in ATD mathspec)
-        void states_wrt_epoch_summation(state_type r_s_i, state_type r_c_i,
-                const double body_mass, state_type &sum_term);
-
-		// A matrix creation function declaration
-		std::vector<double> build_A_matrix(state_type &A_sub);
+        void states_wrt_epoch_summation(const vector3_type &r_s_i,
+				const vector6_type &r_c_i, const double body_mass,
+				vector6_type &sum_term);
 
 		// propagator function
 		void propagate(double TOF, double step_size, double rt, double at, PropObserver &o, std::vector<double> times);
@@ -110,9 +115,9 @@ NBODY::NBODY(state_type &ic, SpiceEpoch epoch, NBodyModel nbd):
 
 // EOMs with STM propagation
 void NBODY::EOM_STM(state_type &state, state_type &d_state, const double t){
-	state_type acc(3, 0);
-  	state_type A_subset (9, 0);
-    state_type epoch_partial_sum_term (6, 0);
+	vector3_type acc{};
+  	matrix3_type A_subset{};
+    vector6_type epoch_partial_sum_term{};
 	
 	// get acceleration and A matrix contribution from central body
 	get_primary_acceleration(state, acc, A_subset);	
@@ -133,44 +138,58 @@ void NBODY::EOM_STM(state_type &state, state_type &d_state, const double t){
 	d_state[5] = acc[2];
 
 	if (prop_STM) {
-		// Create the 6x6 A matrix from the 3x3 subset 
-		state_type A;
-		A = build_A_matrix(A_subset);
-		// Do the phi_dot = A * phi computation. Took this from Nick and RJ, thanks Nick and RJ!
-        // also do the epoch partial A*dq_dt computation in the same loop
-		int state_size = 6;
-		for (int i = 0; i < state_size; i++) {
-            d_state[42 + i] = epoch_partial_sum_term[i];
-        	for (int j = 0; j < state_size; j++) {
-                unsigned int current_index = state_size + i * state_size + j;
+		constexpr unsigned int state_size = 6;
+		constexpr unsigned int stm_offset = 6;
+		constexpr unsigned int epoch_partial_offset = 42;
 
-                d_state[42 + i] += A[i * 6 + j] * state[42 + j];
-	            d_state[current_index] = 0.0;
-        	    for (int k = 0; k < state_size; k++) {
-                    d_state[current_index] += A[i * state_size + k] * state[state_size + state_size * k + j];
-                    }
-                }
-            }
+		// The dynamics matrix has the block form [0 I; U 0]. Apply
+		// those blocks directly instead of constructing and multiplying
+		// a mostly-zero dense 6x6 matrix.
+		for (unsigned int row = 0; row < 3; row++) {
+			d_state[epoch_partial_offset + row] = epoch_partial_sum_term[row];
+			d_state[epoch_partial_offset + row] +=
+				state[epoch_partial_offset + row + 3];
+
+			for (unsigned int col = 0; col < state_size; col++) {
+				d_state[stm_offset + row * state_size + col] =
+					state[stm_offset + (row + 3) * state_size + col];
+			}
+		}
+
+		for (unsigned int row = 0; row < 3; row++) {
+			const unsigned int velocity_row = row + 3;
+			d_state[epoch_partial_offset + velocity_row] =
+				epoch_partial_sum_term[velocity_row];
+			for (unsigned int k = 0; k < 3; k++) {
+				d_state[epoch_partial_offset + velocity_row] +=
+					A_subset[row * 3 + k] * state[epoch_partial_offset + k];
+			}
+
+			for (unsigned int col = 0; col < state_size; col++) {
+				const unsigned int current_index =
+					stm_offset + velocity_row * state_size + col;
+				d_state[current_index] = 0.0;
+				for (unsigned int k = 0; k < 3; k++) {
+					d_state[current_index] += A_subset[row * 3 + k]
+						* state[stm_offset + state_size * k + col];
+				}
+			}
+		}
     }
 };
 
 
 // Primary Acceleration
-void NBODY::get_primary_acceleration(const state_type &state, state_type &acc, state_type &A_subset){
+void NBODY::get_primary_acceleration(const state_type &state,
+	vector3_type &acc, matrix3_type &A_subset){
 	const double mass (central_body.mu/G/sys.m_star);
 	
-	// extract only position components of state
-	state_type RIS {state[0], state[1], state[2]};
-
-	const double RIS_n = sqrt(RIS[0]*RIS[0] + RIS[1]*RIS[1] + RIS[2]*RIS[2]);
+	const double x = state[0];
+	const double y = state[1];
+	const double z = state[2];
+	const double RIS_n = sqrt(x*x + y*y + z*z);
 	const double RIS_n_5 = pow(RIS_n, 5);
 	const double RIS_n_3 = pow(RIS_n, 3);
-	
-	// makes it easier to write and read
-	double x, y, z;
-	x = RIS[0];
-	y = RIS[1];
-	z = RIS[2];
 	
 	// acceleration terms
 	acc[0] -= mass * x / RIS_n_3;
@@ -192,9 +211,10 @@ void NBODY::get_primary_acceleration(const state_type &state, state_type &acc, s
 };
 
 // Perturbing acceleration
-void NBODY::get_perturbing_acceleration(const double t, SpiceBody pert_body,
-	int central_body_ID, cr3bp_system sys, const state_type &state,
-	state_type &acc, state_type &A_subset, state_type &sum_term){
+void NBODY::get_perturbing_acceleration(const double t,
+	const SpiceBody &pert_body, int central_body_ID, const cr3bp_system &sys,
+	const state_type &state, vector3_type &acc, matrix3_type &A_subset,
+	vector6_type &sum_term){
 	
     // Nomenclature: i is central body, j is perturbing body, s is spacecraft
     // Vector definition: rij = rj-ri
@@ -204,11 +224,11 @@ void NBODY::get_perturbing_acceleration(const double t, SpiceBody pert_body,
 	const double t_star (sys.t_star);
 	SpiceDouble r_i_j [6], lighttimes;
 	SpiceDouble epoch_dim (t * t_star);
-    state_type RIJ(6, 0);
+    vector6_type RIJ{};
 	
 	// get position of perturbing body WRT central body	
-	spkezr_c(to_string(pert_body.ID).c_str(), epoch_dim, "J2000", "NONE",
-		 to_string(central_body_ID).c_str(), r_i_j, &lighttimes);
+	spkgeo_c(pert_body.ID, epoch_dim, "J2000", central_body_ID,
+			 r_i_j, &lighttimes);
 
 	// non dimensionalize planet position
 	RIJ[0] = r_i_j[0] / sys.l_star;
@@ -218,9 +238,8 @@ void NBODY::get_perturbing_acceleration(const double t, SpiceBody pert_body,
     RIJ[4] = r_i_j[4] / sys.l_star * sys.t_star;
     RIJ[5] = r_i_j[5] / sys.l_star * sys.t_star;
 	
-	state_type RJS;
+	vector3_type RJS;
 	double RJS_n, RJS_n_3, RJS_n_5, x, y, z;
-	double x_o, y_o, z_o;
 	double RIJ_n, RIJ_n_3;
 	
 	// Vector pointing from perturbing body to spacecraft
@@ -263,11 +282,11 @@ void NBODY::get_perturbing_acceleration(const double t, SpiceBody pert_body,
 	}
 };
 
-void NBODY::states_wrt_epoch_summation(state_type RJS, state_type RIJ,
-                                       const double mass, state_type &sum_term){
+void NBODY::states_wrt_epoch_summation(const vector3_type &RJS,
+	const vector6_type &RIJ, const double mass, vector6_type &sum_term){
     // I = central body, J = Perturbing body, S = Spacecraft
     // Initialize matrix of partials del dq / delRIJ 
-    std::vector<double> PM(9, 0);
+    matrix3_type PM{};
     double RJS_3_inv, RJS_5_inv, RIJ_3_inv, RIJ_5_inv;
 
     // create variables for terms that are used frequently
@@ -286,7 +305,7 @@ void NBODY::states_wrt_epoch_summation(state_type RJS, state_type RIJ,
     PM[6] = PM[2];
     PM[7] = PM[5];
     PM[8] = -1 * mass * (-1 * RJS_3_inv + 3 * RJS[2] * RJS[2] * RJS_5_inv + RIJ_3_inv - 3 * RIJ[2] * RIJ[2] * RIJ_5_inv);
-    std::vector<double> sum_temp(6, 0);
+    vector6_type sum_temp{};
 
     // partial matrix * v_ci as elementwise calculation
     sum_temp[3] = RIJ[3] * PM[0] + RIJ[4] * PM[1] + RIJ[5] * PM[2];
@@ -299,26 +318,6 @@ void NBODY::states_wrt_epoch_summation(state_type RJS, state_type RIJ,
     sum_term[3] += sum_temp[3];
     sum_term[4] += sum_temp[4];
     sum_term[5] += sum_temp[5];
-};
-
-std::vector<double> NBODY::build_A_matrix(state_type &A_sub){
-	std::vector<double> A(36, 0);
-	// Zero matrix block
-	A[3] = 1;
-	A[10] = 1;
-	A[17] = 1;
-	// Terms from bodies block
-	A[18] = A_sub[0];
-	A[19] = A_sub[1];
-	A[20] = A_sub[2];
-	A[24] = A_sub[3];
-	A[25] = A_sub[4];
-	A[26] = A_sub[5];
-	A[30] = A_sub[6];
-	A[31] = A_sub[7];
-	A[32] = A_sub[8];
-
-	return A;
 };
 
 void NBODY::propagate(double t_end, double step_size, double rtol, double atol, PropObserver &o, std::vector<double> times){
