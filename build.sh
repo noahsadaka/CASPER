@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-cmake -B build -S .
-cmake --build build
+set -euo pipefail
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
 cp build/casper.so .
 
